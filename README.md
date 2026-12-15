@@ -1,73 +1,73 @@
 # facewatch
 
-Linux (GNOME) дээр вэбкамераар царай таньж дэлгэцийг автоматаар түгжиж, тайлдаг жижиг хэрэгсэл.
+A small tool that automatically locks and unlocks your Linux (GNOME) screen by recognizing your face through the webcam.
 
-OpenCV-ийн [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) загвар царай илрүүлж, [SFace](https://github.com/opencv/opencv_zoo/tree/main/models/face_recognition_sface) загвар хэн болохыг таньдаг. dlib болон compile хийх шаардлагагүй.
+Faces are detected with OpenCV's [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) model and identified with the [SFace](https://github.com/opencv/opencv_zoo/tree/main/models/face_recognition_sface) model. No dlib and no compiling required.
 
-## Ажиллах журам
+## How it works
 
-| Нөхцөл (дэлгэц нээлттэй) | Үйлдэл |
+| Situation (screen unlocked) | Action |
 |---|---|
-| Камерт өөр хүн ганцаараа | 3 секундэд түгжинэ |
-| Камер таглагдсан (харанхуй, жигд зураг) | 3 секундэд түгжинэ |
-| Хэн ч байхгүй | 10 секундэд түгжинэ |
-| Эзэмшигч + өөр хүн | 60 секундийн дараа анхааруулга (түгжихгүй) |
+| Someone else alone at the camera | Locks after 3 s |
+| Camera covered (dark / featureless image) | Locks after 3 s |
+| Nobody at the camera | Locks after 10 s |
+| Owner + someone else | Warning after 60 s (no lock) |
 
-| Нөхцөл (дэлгэц түгжээтэй) | Үйлдэл |
+| Situation (screen locked) | Action |
 |---|---|
-| Эзэмшигчийн царай | 1–2 секундэд тайлна (PAM) |
-| Танихгүй / 2 хүн / таглагдсан | ердийн нууц үг |
-| Компьютер асаад анх нэвтрэх | үргэлж нууц үг (keyring нээгдэнэ) |
+| Owner's face | Unlocks in 1–2 s (PAM) |
+| Unknown face / two people / camera covered | Normal password |
+| First login after boot | Always password (so the keyring unlocks) |
 
-Дэлгэц түгжээтэй үед түгжих service камерыг суллаж, тайлах модуль ашиглах боломжтой болгодог.
+While the screen is locked, the monitor service releases the camera so the unlock module can use it.
 
-## Суулгах
+## Install
 
 ```bash
 git clone <this repo> ~/apps/facewatch
 cd ~/apps/facewatch
-./setup.sh                                     # venv, OpenCV, моделиуд, systemd unit
-.venv/bin/python facewatch.py enroll           # царайгаа бүртгүүлэх (15 sample)
-.venv/bin/python facewatch.py test             # таних оноог шалгах (Ctrl+C)
-systemctl --user enable --now facewatch        # автоматаар түгжих
-sudo ./install-unlock.sh                       # (заавал биш) царайгаар тайлах
+./setup.sh                                     # venv, OpenCV, models, systemd unit
+.venv/bin/python facewatch.py enroll           # register your face (15 samples)
+.venv/bin/python facewatch.py test             # check match scores (Ctrl+C to stop)
+systemctl --user enable --now facewatch        # start auto-lock
+sudo ./install-unlock.sh                       # (optional) face unlock
 ```
 
-`install-unlock.sh` скрипт `python3-opencv`-ийг apt-аар суулгаж, кодоо root эзэмшилтэй `/opt/facewatch` руу хуулна. Дараа нь self-test хийж, амжилттай болсон тохиолдолд л `/etc/pam.d/gdm-password` файлд `pam_exec` мөр нэмнэ. Анхны файлын нөөцийг `gdm-password.facewatch.bak` нэрээр үлдээнэ.
+`install-unlock.sh` installs `python3-opencv` via apt and copies the code to a root-owned `/opt/facewatch`. It then runs a self-test and only if that passes adds a `pam_exec` line to `/etc/pam.d/gdm-password`. The original file is backed up as `gdm-password.facewatch.bak`.
 
-## Тохиргоо
+## Configuration
 
-`facewatch.service`-ийн `ExecStart` мөрөнд параметр нэмнэ:
+Add options to the `ExecStart` line in `facewatch.service`:
 
 ```
---absent-seconds 10     хэн ч байхгүй үед түгжих хугацаа
---stranger-seconds 3    өөр хүн / таглагдсан үед түгжих хугацаа
---onlooker-seconds 60   хажууд өөр хүн байхад анхааруулах хугацаа
---threshold 0.40        эзэмшигч гэж үзэх оноо (cosine similarity)
---min-face-px 70        үүнээс жижиг (хол байгаа) царайг тооцохгүй
---debug                 алхам бүрийг log-д бичих (зөвхөн хөгжүүлэлтэд)
+--absent-seconds 10     lock after this long with nobody at the camera
+--stranger-seconds 3    lock after this long with someone else / camera covered
+--onlooker-seconds 60   warn when someone else is next to you this long
+--threshold 0.40        score needed to count as the owner (cosine similarity)
+--min-face-px 70        ignore faces smaller than this (people in the background)
+--debug                 log every check (development only)
 ```
 
-Дараа нь: `systemctl --user daemon-reload && systemctl --user restart facewatch`
+Then: `systemctl --user daemon-reload && systemctl --user restart facewatch`
 
-## Log
+## Logs
 
 ```bash
-journalctl --user -u facewatch -f -o cat      # түгжих (JSON)
-sudo tail -f /var/log/facewatch-unlock.log    # тайлах (JSON)
+journalctl --user -u facewatch -f -o cat      # auto-lock (JSON)
+sudo tail -f /var/log/facewatch-unlock.log    # unlock (JSON)
 ```
 
-## Устгах
+## Uninstall
 
 ```bash
 sudo ./install-unlock.sh --remove
 systemctl --user disable --now facewatch
 rm ~/.config/systemd/user/facewatch.service
-rm -r ~/.local/share/facewatch                 # бүртгэсэн царай
+rm -r ~/.local/share/facewatch                 # enrolled face
 ```
 
-## Хязгаарлалт
+## Limitations
 
-- Энгийн RGB камер ашигладаг (IR биш) тул **зураг эсвэл видео үзүүлж тайлах боломжтой.** Нууц үгийг орлох хамгаалалт биш, тав тухыг нэмэх хэрэгсэл гэж үзээрэй.
-- Зураг хадгалахгүй. Зөвхөн царайны 128 хэмжээст вектор `~/.local/share/facewatch/owner.npy`-д (0600 эрхтэй) хадгалагдана.
-- Ubuntu 26.04, GNOME (Wayland, GDM) дээр туршсан.
+- Uses a regular RGB webcam (not IR), so **a photo or video of you may be able to unlock it.** Treat it as a convenience layer, not a replacement for your password.
+- No images are stored. Only 128-dimensional face embeddings are saved in `~/.local/share/facewatch/owner.npy` (mode 0600).
+- Tested on Ubuntu 26.04, GNOME (Wayland, GDM).

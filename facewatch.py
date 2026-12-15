@@ -289,9 +289,9 @@ def cmd_watch(args: argparse.Namespace) -> None:
                     if not onlooker_notified and now - onlooker_since >= args.onlooker_seconds:
                         log(logger, logging.WARNING, "onlooker detected",
                             onlooker_seconds=round(now - onlooker_since), face_count=len(scores))
-                        notify("Таны ард өөр хүн байна",
-                               f"{int(now - onlooker_since)} секундээс дээш хугацаанд "
-                               "өөр хүн таны дэлгэц рүү харж байна.")
+                        notify("Someone is behind you",
+                               f"Another person has been looking at your screen "
+                               f"for over {int(now - onlooker_since)} seconds.")
                         onlooker_notified = True
             elif scores or covered:
                 # a stranger, or the camera is covered (blocks the check) -> same short timeout
