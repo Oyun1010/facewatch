@@ -159,6 +159,18 @@ def is_locked(sid: str) -> bool:
     return out.stdout.strip() == "yes"
 
 
+def sd_notify(state: str) -> None:
+    """Tell systemd we are alive (WatchdogSec in the unit); no-op outside systemd."""
+    addr = os.environ.get("NOTIFY_SOCKET")
+    if not addr:
+        return
+    import socket
+    if addr.startswith("@"):
+        addr = "\0" + addr[1:]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+        sock.sendto(state.encode(), addr)
+
+
 def notify(title: str, body: str) -> None:
     subprocess.run(["notify-send", "-u", "critical", "-i", "dialog-warning", "-a", "facewatch",
                     title, body], check=False, capture_output=True)
@@ -251,8 +263,10 @@ def cmd_watch(args: argparse.Namespace) -> None:
     onlooker_since: float | None = None
     onlooker_last_seen = 0.0
     onlooker_notified = False
+    sd_notify("READY=1")
     try:
         while True:
+            sd_notify("WATCHDOG=1")  # if a camera read hangs, systemd restarts us
             now = time.monotonic()
             if is_locked(sid):
                 cam.release()

@@ -4,8 +4,10 @@ After=graphical-session.target
 PartOf=graphical-session.target
 
 [Service]
+Type=notify
+WatchdogSec=30
 ExecStart=%h/apps/facewatch/.venv/bin/python %h/apps/facewatch/facewatch.py watch --absent-seconds 10
-Restart=on-failure
+Restart=always
 RestartSec=5
 
 [Install]

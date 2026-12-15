@@ -23,6 +23,7 @@ import argparse
 import json
 import os
 import pwd
+import signal
 import stat
 import subprocess
 import sys
@@ -40,6 +41,7 @@ from facewatch import Camera, FaceEngine, best_score  # noqa: E402
 UNLOCK_THRESHOLD = 0.50     # stricter than the 0.40 used for auto-lock
 REQUIRED_MATCHES = 3        # matching frames needed
 DEADLINE_SECONDS = 4.0      # give up and fall back to the password after this
+HARD_TIMEOUT_SECONDS = 6    # kill switch if anything hangs (e.g. a stuck camera)
 CAMERA_INDEX = 0
 MIN_FACE_PX = 70
 EMBEDDING_DIM = 128
@@ -118,7 +120,14 @@ def verify(owner: np.ndarray) -> tuple[bool, float]:
     return False, best
 
 
+def _hard_timeout(signum, frame) -> None:
+    log("ERROR", "unlock timed out", timeout_seconds=HARD_TIMEOUT_SECONDS)
+    os._exit(1)  # never leave the lock screen waiting; fall back to the password
+
+
 def main() -> int:
+    signal.signal(signal.SIGALRM, _hard_timeout)
+    signal.alarm(HARD_TIMEOUT_SECONDS)
     ap = argparse.ArgumentParser()
     ap.add_argument("--test", action="store_true", help="skip PAM/lock checks, just verify the face")
     ap.add_argument("--user")
