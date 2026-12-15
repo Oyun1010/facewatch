@@ -41,6 +41,7 @@ DATA_DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) /
 OWNER_FILE = DATA_DIR / "owner.npy"
 
 SERVICE_NAME = "facewatch"
+STRANGER_DET_SCORE = 0.9  # detector confidence needed before a non-owner face counts as a stranger
 ONLOOKER_GAP = 10.0  # seconds without seeing the other person before the episode resets
 RUN_ID = uuid.uuid4().hex
 
@@ -234,7 +235,7 @@ def cmd_test(args: argparse.Namespace) -> None:
 
 def cmd_watch(args: argparse.Namespace) -> None:
     logger = setup_logging(args.debug)
-    engine = FaceEngine(args.min_face_px)
+    engine = FaceEngine(args.min_face_px, det_score=args.det_score)
     owner = load_owner()
     cam = Camera(args.camera)
     sid = graphical_session_id()
@@ -242,7 +243,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
         raise SystemExit("cannot find graphical session id")
     log(logger, logging.INFO, "monitor started", session_id=sid, threshold=args.threshold,
         stranger_seconds=args.stranger_seconds, covered_seconds=args.covered_seconds,
-        absent_seconds=args.absent_seconds, interval=args.interval)
+        absent_seconds=args.absent_seconds, interval=args.interval, det_score=args.det_score)
 
     last_owner = time.monotonic()
     stranger_since: float | None = None
@@ -273,8 +274,13 @@ def cmd_watch(args: argparse.Namespace) -> None:
             if covered:  # nothing to recognise; skip the (slower) face models
                 scores = []
             else:
-                faces = engine.faces(frame)
-                scores = [best_score(engine.embed(frame, f), owner) for f in faces]
+                # Low-confidence detections (det_score..0.9, e.g. a turned head) only count
+                # when they match the owner; only confident detections count as a stranger.
+                scores = []
+                for f in engine.faces(frame):
+                    s = best_score(engine.embed(frame, f), owner)
+                    if s >= args.threshold or f[14] >= STRANGER_DET_SCORE:
+                        scores.append(s)
             log(logger, logging.DEBUG, "tick", face_count=len(scores),
                 best_score=round(max(scores), 3) if scores else None,
                 seconds_since_owner=round(now - last_owner, 1),
@@ -348,7 +354,9 @@ def main() -> None:
     e.add_argument("--samples", type=int, default=15)
     sub.add_parser("test")
     w = sub.add_parser("watch")
-    w.add_argument("--stranger-seconds", type=float, default=3.0)
+    w.add_argument("--stranger-seconds", type=float, default=1.0)
+    w.add_argument("--det-score", type=float, default=0.7,
+                   help="face detector confidence; lower catches turned heads (owner only)")
     w.add_argument("--covered-seconds", type=float, default=0.5)
     w.add_argument("--absent-seconds", type=float, default=30.0)
     w.add_argument("--onlooker-seconds", type=float, default=60.0,

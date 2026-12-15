@@ -8,7 +8,7 @@ Faces are detected with OpenCV's [YuNet](https://github.com/opencv/opencv_zoo/tr
 
 | Situation (screen unlocked) | Action |
 |---|---|
-| Someone else alone at the camera | Locks after 3 s |
+| Someone else alone at the camera | Locks after 1 s |
 | Camera covered (dark / featureless image) | Locks in about 1 s |
 | Nobody at the camera | Locks after 10 s |
 | Owner + someone else | Warning after 60 s (no lock) |
@@ -41,11 +41,12 @@ Add options to the `ExecStart` line in `facewatch.service`:
 
 ```
 --absent-seconds 10     lock after this long with nobody at the camera
---stranger-seconds 3    lock after this long with someone else at the camera
+--stranger-seconds 1    lock after this long with someone else at the camera
 --covered-seconds 0.5   lock after this long with the camera covered
 --onlooker-seconds 60   warn when someone else is next to you this long
 --threshold 0.40        score needed to count as the owner (cosine similarity)
 --min-face-px 70        ignore faces smaller than this (people in the background)
+--det-score 0.7         face detector confidence; low-confidence faces count only if they match you
 --debug                 log every check (development only)
 ```
 
