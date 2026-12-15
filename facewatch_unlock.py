@@ -90,7 +90,7 @@ def load_owner(pw: pwd.struct_passwd) -> np.ndarray:
 
 def covered(frame: np.ndarray) -> bool:
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    return float(gray.mean()) < 35.0 or float(gray.std()) < 12.0
+    return float(gray.mean()) < 15.0 or float(gray.std()) < 12.0
 
 
 def verify(owner: np.ndarray) -> tuple[bool, float]:

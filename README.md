@@ -45,6 +45,7 @@ Add options to the `ExecStart` line in `facewatch.service`:
 --covered-seconds 0.5   lock after this long with the camera covered
 --onlooker-seconds 60   warn when someone else is next to you this long
 --threshold 0.40        score needed to count as the owner (cosine similarity)
+--stranger-threshold 0.25  score below which a face counts as a stranger (in between: ignored)
 --min-face-px 70        ignore faces smaller than this (people in the background)
 --det-score 0.7         face detector confidence; low-confidence faces count only if they match you
 --debug                 log every check (development only)

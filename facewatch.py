@@ -255,7 +255,9 @@ def cmd_watch(args: argparse.Namespace) -> None:
         raise SystemExit("cannot find graphical session id")
     log(logger, logging.INFO, "monitor started", session_id=sid, threshold=args.threshold,
         stranger_seconds=args.stranger_seconds, covered_seconds=args.covered_seconds,
-        absent_seconds=args.absent_seconds, interval=args.interval, det_score=args.det_score)
+        absent_seconds=args.absent_seconds, interval=args.interval, det_score=args.det_score,
+        stranger_threshold=args.stranger_threshold, dark_level=args.dark_level,
+        flat_level=args.flat_level)
 
     last_owner = time.monotonic()
     stranger_since: float | None = None
@@ -293,7 +295,11 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 scores = []
                 for f in engine.faces(frame):
                     s = best_score(engine.embed(frame, f), owner)
-                    if s >= args.threshold or f[14] >= STRANGER_DET_SCORE:
+                    # owner: s >= threshold; stranger: confident face with s < stranger_threshold;
+                    # anything in between (e.g. the owner turned sideways) is ignored
+                    if s >= args.threshold or (
+                        s < args.stranger_threshold and f[14] >= STRANGER_DET_SCORE
+                    ):
                         scores.append(s)
             log(logger, logging.DEBUG, "tick", face_count=len(scores),
                 best_score=round(max(scores), 3) if scores else None,
@@ -375,7 +381,10 @@ def main() -> None:
     w.add_argument("--absent-seconds", type=float, default=30.0)
     w.add_argument("--onlooker-seconds", type=float, default=60.0,
                    help="warn (no lock) when someone else is next to the owner this long")
-    w.add_argument("--dark-level", type=float, default=35.0,
+    w.add_argument("--stranger-threshold", type=float, default=0.25,
+                   help="a face must score below this to count as a stranger "
+                        "(between this and --threshold it is ignored)")
+    w.add_argument("--dark-level", type=float, default=15.0,
                    help="mean gray level below which the camera counts as covered")
     w.add_argument("--flat-level", type=float, default=12.0,
                    help="gray std-dev below which the image counts as covered (no detail)")
