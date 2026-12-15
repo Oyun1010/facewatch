@@ -1,0 +1,353 @@
+#!/usr/bin/env python3
+"""facewatch: lock the desktop session when the owner's face is not at the webcam.
+
+Subcommands:
+  enroll  capture the owner's face (embeddings only, no images are stored)
+  test    print live match scores, for tuning the threshold
+  watch   run the monitor (used by the systemd user service)
+
+Lock rules while the session is unlocked:
+  * a face that is not the owner is in front of the camera for STRANGER_SECONDS -> lock
+  * the camera is covered (dark / featureless) for STRANGER_SECONDS            -> lock
+  * no face at all for ABSENT_SECONDS                                          -> lock
+  * the owner is visible                                                       -> nothing
+  * the owner plus someone else for ONLOOKER_SECONDS (60s)                     -> warning only
+While the session is locked the camera is released, so the unlock
+authenticator (Howdy) can use it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import logging
+import os
+import subprocess
+import sys
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+APP_DIR = Path(__file__).resolve().parent
+MODEL_DIR = APP_DIR / "models"
+DETECTOR_MODEL = MODEL_DIR / "face_detection_yunet_2023mar.onnx"
+RECOGNIZER_MODEL = MODEL_DIR / "face_recognition_sface_2021dec.onnx"
+DATA_DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "facewatch"
+OWNER_FILE = DATA_DIR / "owner.npy"
+
+SERVICE_NAME = "facewatch"
+ONLOOKER_GAP = 10.0  # seconds without seeing the other person before the episode resets
+RUN_ID = uuid.uuid4().hex
+
+
+# --------------------------------------------------------------------------- logging
+class JsonFormatter(logging.Formatter):
+    """Structured JSON lines; message stays constant, dynamic values go in fields."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        entry = {
+            "@timestamp": datetime.fromtimestamp(record.created, timezone.utc).isoformat(),
+            "level": record.levelname,
+            "message": record.getMessage(),
+            "service": SERVICE_NAME,
+            "env": os.environ.get("FACEWATCH_ENV", "local"),
+            "request_id": RUN_ID,
+            "logger": record.name,
+        }
+        entry.update(getattr(record, "fields", {}))
+        if record.exc_info:
+            entry["exception"] = self.formatException(record.exc_info)
+        return json.dumps(entry, ensure_ascii=False)
+
+
+def setup_logging(debug: bool = False) -> logging.Logger:
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(JsonFormatter())
+    root = logging.getLogger()
+    root.handlers[:] = [handler]
+    root.setLevel(logging.DEBUG if debug else logging.INFO)
+    return logging.getLogger("facewatch.monitor")
+
+
+def log(logger: logging.Logger, level: int, message: str, **fields) -> None:
+    logger.log(level, message, extra={"fields": fields})
+
+
+# --------------------------------------------------------------------------- face engine
+class FaceEngine:
+    def __init__(self, min_face_px: int, det_score: float = 0.9):
+        for model in (DETECTOR_MODEL, RECOGNIZER_MODEL):
+            if not model.exists():
+                raise SystemExit(f"missing model file: {model}")
+        self.detector = cv2.FaceDetectorYN.create(str(DETECTOR_MODEL), "", (320, 320), det_score)
+        self.recognizer = cv2.FaceRecognizerSF.create(str(RECOGNIZER_MODEL), "")
+        self.min_face_px = min_face_px
+
+    def faces(self, frame: np.ndarray) -> list[np.ndarray]:
+        """Faces large enough to be someone sitting at the computer (ignores background people)."""
+        h, w = frame.shape[:2]
+        self.detector.setInputSize((w, h))
+        _, found = self.detector.detect(frame)
+        if found is None:
+            return []
+        return [f for f in found if f[2] >= self.min_face_px and f[3] >= self.min_face_px]
+
+    def embed(self, frame: np.ndarray, face: np.ndarray) -> np.ndarray:
+        aligned = self.recognizer.alignCrop(frame, face)
+        feat = self.recognizer.feature(aligned).flatten()
+        return feat / np.linalg.norm(feat)
+
+
+def best_score(embedding: np.ndarray, owner: np.ndarray) -> float:
+    return float(np.max(owner @ embedding))
+
+
+def load_owner() -> np.ndarray:
+    if not OWNER_FILE.exists():
+        raise SystemExit("no enrolled face; run: facewatch.py enroll")
+    return np.load(OWNER_FILE)
+
+
+# --------------------------------------------------------------------------- camera
+class Camera:
+    def __init__(self, index: int):
+        self.index = index
+        self.cap: cv2.VideoCapture | None = None
+
+    def read(self) -> np.ndarray | None:
+        if self.cap is None:
+            self.cap = cv2.VideoCapture(self.index, cv2.CAP_V4L2)
+            self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+            self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+            for _ in range(3):  # let auto-exposure settle
+                self.cap.read()
+        ok, frame = self.cap.read()
+        if not ok:
+            self.release()
+            return None
+        return frame
+
+    def release(self) -> None:
+        if self.cap is not None:
+            self.cap.release()
+            self.cap = None
+
+
+# --------------------------------------------------------------------------- session (logind)
+def graphical_session_id() -> str | None:
+    sid = os.environ.get("XDG_SESSION_ID")
+    if sid:
+        return sid
+    out = subprocess.run(
+        ["loginctl", "show-user", getpass.getuser(), "-p", "Display", "--value"],
+        capture_output=True, text=True,
+    )
+    return out.stdout.strip() or None
+
+
+def is_locked(sid: str) -> bool:
+    out = subprocess.run(
+        ["loginctl", "show-session", sid, "-p", "LockedHint", "--value"],
+        capture_output=True, text=True,
+    )
+    return out.stdout.strip() == "yes"
+
+
+def notify(title: str, body: str) -> None:
+    subprocess.run(["notify-send", "-u", "critical", "-i", "dialog-warning", "-a", "facewatch",
+                    title, body], check=False, capture_output=True)
+
+
+def lock(sid: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["loginctl", "lock-session", sid], capture_output=True, text=True)
+
+
+# --------------------------------------------------------------------------- commands
+def cmd_enroll(args: argparse.Namespace) -> None:
+    engine = FaceEngine(args.min_face_px)
+    cam = Camera(args.camera)
+    print(f"Look at the camera and slowly turn your head a little (left/right/up/down).")
+    print(f"Capturing {args.samples} samples...")
+    embeddings: list[np.ndarray] = []
+    deadline = time.monotonic() + 60
+    try:
+        while len(embeddings) < args.samples and time.monotonic() < deadline:
+            frame = cam.read()
+            if frame is None:
+                time.sleep(0.2)
+                continue
+            faces = engine.faces(frame)
+            if len(faces) != 1:
+                print(f"\r  need exactly one face in view (seen {len(faces)})   ", end="", flush=True)
+                time.sleep(0.2)
+                continue
+            emb = engine.embed(frame, faces[0])
+            # skip near-duplicate frames so samples cover different angles
+            if embeddings and float(np.max(np.stack(embeddings) @ emb)) > 0.97:
+                time.sleep(0.1)
+                continue
+            embeddings.append(emb)
+            print(f"\r  captured {len(embeddings)}/{args.samples}                 ", end="", flush=True)
+            time.sleep(0.4)
+    finally:
+        cam.release()
+    print()
+    if len(embeddings) < max(5, args.samples // 2):
+        raise SystemExit("not enough samples captured; try again with better light")
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(DATA_DIR, 0o700)
+    np.save(OWNER_FILE, np.stack(embeddings))
+    os.chmod(OWNER_FILE, 0o600)
+    print(f"Saved {len(embeddings)} face samples to {OWNER_FILE}")
+
+
+def cmd_test(args: argparse.Namespace) -> None:
+    engine = FaceEngine(args.min_face_px)
+    owner = load_owner()
+    cam = Camera(args.camera)
+    print(f"threshold={args.threshold}  (Ctrl+C to stop)")
+    try:
+        while True:
+            frame = cam.read()
+            if frame is None:
+                print("camera read failed")
+                time.sleep(1)
+                continue
+            faces = engine.faces(frame)
+            if not faces:
+                print("no face")
+            for f in faces:
+                s = best_score(engine.embed(frame, f), owner)
+                tag = "OWNER" if s >= args.threshold else "STRANGER"
+                print(f"{tag:8s} score={s:.3f} size={int(f[2])}px")
+            time.sleep(args.interval)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        cam.release()
+
+
+def cmd_watch(args: argparse.Namespace) -> None:
+    logger = setup_logging(args.debug)
+    engine = FaceEngine(args.min_face_px)
+    owner = load_owner()
+    cam = Camera(args.camera)
+    sid = graphical_session_id()
+    if not sid:
+        raise SystemExit("cannot find graphical session id")
+    log(logger, logging.INFO, "monitor started", session_id=sid, threshold=args.threshold,
+        stranger_seconds=args.stranger_seconds, absent_seconds=args.absent_seconds)
+
+    last_owner = time.monotonic()
+    stranger_since: float | None = None
+    onlooker_since: float | None = None
+    onlooker_last_seen = 0.0
+    onlooker_notified = False
+    try:
+        while True:
+            now = time.monotonic()
+            if is_locked(sid):
+                cam.release()
+                last_owner, stranger_since = now, None
+                onlooker_since, onlooker_notified = None, False
+                time.sleep(2)
+                continue
+
+            frame = cam.read()
+            if frame is None:
+                log(logger, logging.WARNING, "camera read failed", camera_index=args.camera)
+                time.sleep(2)
+                continue
+
+            faces = engine.faces(frame)
+            scores = [best_score(engine.embed(frame, f), owner) for f in faces]
+            reason = None
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            brightness, contrast = float(gray.mean()), float(gray.std())
+            covered = brightness < args.dark_level or contrast < args.flat_level
+            log(logger, logging.DEBUG, "tick", face_count=len(scores),
+                best_score=round(max(scores), 3) if scores else None,
+                seconds_since_owner=round(now - last_owner, 1),
+                frame_brightness=round(brightness, 1), frame_contrast=round(contrast, 1),
+                covered=covered)
+
+            # an onlooker episode ends once nobody else has been seen for ONLOOKER_GAP seconds
+            if onlooker_since is not None and now - onlooker_last_seen > ONLOOKER_GAP:
+                onlooker_since, onlooker_notified = None, False
+
+            if any(s >= args.threshold for s in scores):
+                last_owner, stranger_since = now, None
+                if any(s < args.threshold for s in scores):
+                    # owner is here, so no lock; just warn if someone else stays a long time
+                    onlooker_last_seen = now
+                    onlooker_since = onlooker_since or now
+                    if not onlooker_notified and now - onlooker_since >= args.onlooker_seconds:
+                        log(logger, logging.WARNING, "onlooker detected",
+                            onlooker_seconds=round(now - onlooker_since), face_count=len(scores))
+                        notify("Таны ард өөр хүн байна",
+                               f"{int(now - onlooker_since)} секундээс дээш хугацаанд "
+                               "өөр хүн таны дэлгэц рүү харж байна.")
+                        onlooker_notified = True
+            elif scores or covered:
+                # a stranger, or the camera is covered (blocks the check) -> same short timeout
+                stranger_since = stranger_since or now
+                if now - stranger_since >= args.stranger_seconds:
+                    reason = "stranger" if scores else "camera_covered"
+            else:
+                stranger_since = None
+                if now - last_owner >= args.absent_seconds:
+                    reason = "absent"
+
+            if reason:
+                log(logger, logging.INFO, "locking session", reason=reason,
+                    best_score=round(max(scores), 3) if scores else None, face_count=len(scores))
+                cam.release()
+                res = lock(sid)
+                if res.returncode != 0:
+                    log(logger, logging.ERROR, "lock command failed",
+                        return_code=res.returncode, stderr=res.stderr.strip())
+                last_owner, stranger_since = now, None
+                time.sleep(3)
+                continue
+
+            time.sleep(args.interval)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        cam.release()
+        log(logger, logging.INFO, "monitor stopped")
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--camera", type=int, default=0)
+    p.add_argument("--threshold", type=float, default=0.40,
+                   help="cosine similarity needed to count as the owner (SFace; 0.363 is the model's default)")
+    p.add_argument("--min-face-px", type=int, default=70,
+                   help="ignore faces smaller than this (people far in the background)")
+    p.add_argument("--interval", type=float, default=1.0, help="seconds between checks")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    e = sub.add_parser("enroll")
+    e.add_argument("--samples", type=int, default=15)
+    sub.add_parser("test")
+    w = sub.add_parser("watch")
+    w.add_argument("--stranger-seconds", type=float, default=3.0)
+    w.add_argument("--absent-seconds", type=float, default=30.0)
+    w.add_argument("--onlooker-seconds", type=float, default=60.0,
+                   help="warn (no lock) when someone else is next to the owner this long")
+    w.add_argument("--dark-level", type=float, default=35.0,
+                   help="mean gray level below which the camera counts as covered")
+    w.add_argument("--flat-level", type=float, default=12.0,
+                   help="gray std-dev below which the image counts as covered (no detail)")
+    w.add_argument("--debug", action="store_true", help="log every check (dev only)")
+    args = p.parse_args()
+    {"enroll": cmd_enroll, "test": cmd_test, "watch": cmd_watch}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,12 @@
+[Unit]
+Description=facewatch - lock screen when owner's face is not at the webcam
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=%h/apps/facewatch/.venv/bin/python %h/apps/facewatch/facewatch.py watch --absent-seconds 10
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
