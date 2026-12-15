@@ -8,7 +8,7 @@ Subcommands:
 
 Lock rules while the session is unlocked:
   * a face that is not the owner is in front of the camera for STRANGER_SECONDS -> lock
-  * the camera is covered (dark / featureless) for COVERED_SECONDS (1s)       -> lock
+  * the camera is covered (dark / featureless) for COVERED_SECONDS (0.5s)     -> lock
   * no face at all for ABSENT_SECONDS                                          -> lock
   * the owner is visible                                                       -> nothing
   * the owner plus someone else for ONLOOKER_SECONDS (60s)                     -> warning only
@@ -349,7 +349,7 @@ def main() -> None:
     sub.add_parser("test")
     w = sub.add_parser("watch")
     w.add_argument("--stranger-seconds", type=float, default=3.0)
-    w.add_argument("--covered-seconds", type=float, default=1.0)
+    w.add_argument("--covered-seconds", type=float, default=0.5)
     w.add_argument("--absent-seconds", type=float, default=30.0)
     w.add_argument("--onlooker-seconds", type=float, default=60.0,
                    help="warn (no lock) when someone else is next to the owner this long")
