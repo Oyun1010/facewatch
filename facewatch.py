@@ -8,7 +8,7 @@ Subcommands:
 
 Lock rules while the session is unlocked:
   * a face that is not the owner is in front of the camera for STRANGER_SECONDS -> lock
-  * the camera is covered (dark / featureless) for STRANGER_SECONDS            -> lock
+  * the camera is covered (dark / featureless) for COVERED_SECONDS (1s)       -> lock
   * no face at all for ABSENT_SECONDS                                          -> lock
   * the owner is visible                                                       -> nothing
   * the owner plus someone else for ONLOOKER_SECONDS (60s)                     -> warning only
@@ -241,10 +241,12 @@ def cmd_watch(args: argparse.Namespace) -> None:
     if not sid:
         raise SystemExit("cannot find graphical session id")
     log(logger, logging.INFO, "monitor started", session_id=sid, threshold=args.threshold,
-        stranger_seconds=args.stranger_seconds, absent_seconds=args.absent_seconds)
+        stranger_seconds=args.stranger_seconds, covered_seconds=args.covered_seconds,
+        absent_seconds=args.absent_seconds, interval=args.interval)
 
     last_owner = time.monotonic()
     stranger_since: float | None = None
+    covered_since: float | None = None
     onlooker_since: float | None = None
     onlooker_last_seen = 0.0
     onlooker_notified = False
@@ -253,7 +255,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
             now = time.monotonic()
             if is_locked(sid):
                 cam.release()
-                last_owner, stranger_since = now, None
+                last_owner, stranger_since, covered_since = now, None, None
                 onlooker_since, onlooker_notified = None, False
                 time.sleep(2)
                 continue
@@ -264,12 +266,15 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 time.sleep(2)
                 continue
 
-            faces = engine.faces(frame)
-            scores = [best_score(engine.embed(frame, f), owner) for f in faces]
             reason = None
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             brightness, contrast = float(gray.mean()), float(gray.std())
             covered = brightness < args.dark_level or contrast < args.flat_level
+            if covered:  # nothing to recognise; skip the (slower) face models
+                scores = []
+            else:
+                faces = engine.faces(frame)
+                scores = [best_score(engine.embed(frame, f), owner) for f in faces]
             log(logger, logging.DEBUG, "tick", face_count=len(scores),
                 best_score=round(max(scores), 3) if scores else None,
                 seconds_since_owner=round(now - last_owner, 1),
@@ -279,6 +284,9 @@ def cmd_watch(args: argparse.Namespace) -> None:
             # an onlooker episode ends once nobody else has been seen for ONLOOKER_GAP seconds
             if onlooker_since is not None and now - onlooker_last_seen > ONLOOKER_GAP:
                 onlooker_since, onlooker_notified = None, False
+
+            if not covered:
+                covered_since = None
 
             if any(s >= args.threshold for s in scores):
                 last_owner, stranger_since = now, None
@@ -293,11 +301,15 @@ def cmd_watch(args: argparse.Namespace) -> None:
                                f"Another person has been looking at your screen "
                                f"for over {int(now - onlooker_since)} seconds.")
                         onlooker_notified = True
-            elif scores or covered:
-                # a stranger, or the camera is covered (blocks the check) -> same short timeout
+            elif covered:
+                # covering the camera would block the check -> lock fast
+                covered_since = covered_since or now
+                if now - covered_since >= args.covered_seconds:
+                    reason = "camera_covered"
+            elif scores:
                 stranger_since = stranger_since or now
                 if now - stranger_since >= args.stranger_seconds:
-                    reason = "stranger" if scores else "camera_covered"
+                    reason = "stranger"
             else:
                 stranger_since = None
                 if now - last_owner >= args.absent_seconds:
@@ -311,7 +323,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 if res.returncode != 0:
                     log(logger, logging.ERROR, "lock command failed",
                         return_code=res.returncode, stderr=res.stderr.strip())
-                last_owner, stranger_since = now, None
+                last_owner, stranger_since, covered_since = now, None, None
                 time.sleep(3)
                 continue
 
@@ -330,13 +342,14 @@ def main() -> None:
                    help="cosine similarity needed to count as the owner (SFace; 0.363 is the model's default)")
     p.add_argument("--min-face-px", type=int, default=70,
                    help="ignore faces smaller than this (people far in the background)")
-    p.add_argument("--interval", type=float, default=1.0, help="seconds between checks")
+    p.add_argument("--interval", type=float, default=0.5, help="seconds between checks")
     sub = p.add_subparsers(dest="cmd", required=True)
     e = sub.add_parser("enroll")
     e.add_argument("--samples", type=int, default=15)
     sub.add_parser("test")
     w = sub.add_parser("watch")
     w.add_argument("--stranger-seconds", type=float, default=3.0)
+    w.add_argument("--covered-seconds", type=float, default=1.0)
     w.add_argument("--absent-seconds", type=float, default=30.0)
     w.add_argument("--onlooker-seconds", type=float, default=60.0,
                    help="warn (no lock) when someone else is next to the owner this long")
