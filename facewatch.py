@@ -42,9 +42,11 @@ OWNER_FILE = DATA_DIR / "owner.npy"
 
 SERVICE_NAME = "facewatch"
 STRANGER_DET_SCORE = 0.9  # detector confidence needed before a non-owner face counts as a stranger
-ONLOOKER_GAP = 10.0
+ONLOOKER_GAP = 10.0  # seconds without seeing the other person before the episode resets
 TRACK_GAP = 1.5   # seconds a tracked owner face may go undetected and still be followed
-TRACK_IOU = 0.3   # box overlap needed to treat a face as the same (tracked) owner face  # seconds without seeing the other person before the episode resets
+TRACK_IOU = 0.3   # box overlap needed to treat a face as the same (tracked) owner face
+TRACK_DET_SCORE = 0.3  # weak detections (strongly turned head) may continue an owner track
+TRACK_WEAK_MAX = 30.0  # ...but only this long after the last confident sighting of the owner
 RUN_ID = uuid.uuid4().hex
 
 
@@ -271,7 +273,7 @@ def cmd_test(args: argparse.Namespace) -> None:
 
 def cmd_watch(args: argparse.Namespace) -> None:
     logger = setup_logging(args.debug)
-    engine = FaceEngine(args.min_face_px, det_score=args.det_score)
+    engine = FaceEngine(args.min_face_px, det_score=min(args.det_score, TRACK_DET_SCORE))
     owner = load_owner()
     cam = Camera(args.camera)
     sid = graphical_session_id()
@@ -287,6 +289,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
     stranger_since: float | None = None
     tracked_box: np.ndarray | None = None  # last position of the verified owner's face
     tracked_seen = 0.0
+    confident_seen = 0.0  # last time the tracked owner face was a confident detection
     covered_since: float | None = None
     onlooker_since: float | None = None
     onlooker_last_seen = 0.0
@@ -325,6 +328,14 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 tracked_now = 0
                 tracking = tracked_box is not None and now - tracked_seen <= TRACK_GAP
                 for f in engine.faces(frame):
+                    if f[14] < args.det_score:
+                        # weak detection: only used to keep following the owner's face
+                        if (tracking and now - confident_seen <= TRACK_WEAK_MAX
+                                and iou(f[:4], tracked_box) >= TRACK_IOU):
+                            tracked_now += 1
+                            new_box = f[:4]
+                            scores.append(args.threshold)
+                        continue
                     s = best_score(engine.embed(frame, f), owner)
                     if s < args.threshold and tracking and iou(f[:4], tracked_box) >= TRACK_IOU:
                         # same face, same place as the verified owner a moment ago
@@ -333,6 +344,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
                         s = args.threshold
                     if s >= args.threshold:
                         new_box = f[:4]
+                        confident_seen = now
                     # owner: s >= threshold; stranger: confident face with s < stranger_threshold;
                     # anything in between (e.g. the owner turned sideways) is ignored
                     if s >= args.threshold or (
