@@ -42,7 +42,9 @@ OWNER_FILE = DATA_DIR / "owner.npy"
 
 SERVICE_NAME = "facewatch"
 STRANGER_DET_SCORE = 0.9  # detector confidence needed before a non-owner face counts as a stranger
-ONLOOKER_GAP = 10.0  # seconds without seeing the other person before the episode resets
+ONLOOKER_GAP = 10.0
+TRACK_GAP = 1.5   # seconds a tracked owner face may go undetected and still be followed
+TRACK_IOU = 0.3   # box overlap needed to treat a face as the same (tracked) owner face  # seconds without seeing the other person before the episode resets
 RUN_ID = uuid.uuid4().hex
 
 
@@ -102,6 +104,16 @@ class FaceEngine:
         aligned = self.recognizer.alignCrop(frame, face)
         feat = self.recognizer.feature(aligned).flatten()
         return feat / np.linalg.norm(feat)
+
+
+def iou(a: np.ndarray, b: np.ndarray) -> float:
+    """Overlap of two (x, y, w, h) boxes, 0..1."""
+    ax2, ay2, bx2, by2 = a[0] + a[2], a[1] + a[3], b[0] + b[2], b[1] + b[3]
+    iw = max(0.0, min(ax2, bx2) - max(a[0], b[0]))
+    ih = max(0.0, min(ay2, by2) - max(a[1], b[1]))
+    inter = iw * ih
+    union = a[2] * a[3] + b[2] * b[3] - inter
+    return float(inter / union) if union > 0 else 0.0
 
 
 def best_score(embedding: np.ndarray, owner: np.ndarray) -> float:
@@ -182,9 +194,14 @@ def lock(sid: str) -> subprocess.CompletedProcess:
 
 # --------------------------------------------------------------------------- commands
 def cmd_enroll(args: argparse.Namespace) -> None:
-    engine = FaceEngine(args.min_face_px)
+    engine = FaceEngine(args.min_face_px, det_score=0.7)  # 0.7 also captures turned heads
     cam = Camera(args.camera)
-    print(f"Look at the camera and slowly turn your head a little (left/right/up/down).")
+    existing = np.load(OWNER_FILE) if args.append and OWNER_FILE.exists() else None
+    if existing is not None:
+        print(f"Adding to {len(existing)} existing samples.")
+        print("Look at your screen as you work: turn left/right, look down at the keyboard.")
+    else:
+        print("Look at the camera and slowly turn your head a little (left/right/up/down).")
     print(f"Capturing {args.samples} samples...")
     embeddings: list[np.ndarray] = []
     deadline = time.monotonic() + 60
@@ -201,7 +218,8 @@ def cmd_enroll(args: argparse.Namespace) -> None:
                 continue
             emb = engine.embed(frame, faces[0])
             # skip near-duplicate frames so samples cover different angles
-            if embeddings and float(np.max(np.stack(embeddings) @ emb)) > 0.97:
+            known = embeddings + (list(existing) if existing is not None else [])
+            if known and float(np.max(np.stack(known) @ emb)) > 0.97:
                 time.sleep(0.1)
                 continue
             embeddings.append(emb)
@@ -214,9 +232,15 @@ def cmd_enroll(args: argparse.Namespace) -> None:
         raise SystemExit("not enough samples captured; try again with better light")
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     os.chmod(DATA_DIR, 0o700)
-    np.save(OWNER_FILE, np.stack(embeddings))
-    os.chmod(OWNER_FILE, 0o600)
-    print(f"Saved {len(embeddings)} face samples to {OWNER_FILE}")
+    combined = np.stack(embeddings)
+    if existing is not None:
+        combined = np.concatenate([existing, combined])
+    tmp = OWNER_FILE.with_suffix(".tmp.npy")
+    np.save(tmp, combined)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, OWNER_FILE)  # atomic: the monitor/unlock never read a half-written file
+    print(f"Saved {len(combined)} face samples ({len(embeddings)} new) to {OWNER_FILE}")
+    print("Restart the monitor to use them: systemctl --user restart facewatch")
 
 
 def cmd_test(args: argparse.Namespace) -> None:
@@ -261,6 +285,8 @@ def cmd_watch(args: argparse.Namespace) -> None:
 
     last_owner = time.monotonic()
     stranger_since: float | None = None
+    tracked_box: np.ndarray | None = None  # last position of the verified owner's face
+    tracked_seen = 0.0
     covered_since: float | None = None
     onlooker_since: float | None = None
     onlooker_last_seen = 0.0
@@ -273,6 +299,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
             if is_locked(sid):
                 cam.release()
                 last_owner, stranger_since, covered_since = now, None, None
+                tracked_box = None
                 onlooker_since, onlooker_notified = None, False
                 time.sleep(2)
                 continue
@@ -287,23 +314,36 @@ def cmd_watch(args: argparse.Namespace) -> None:
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             brightness, contrast = float(gray.mean()), float(gray.std())
             covered = brightness < args.dark_level or contrast < args.flat_level
+            tracked_now = 0
             if covered:  # nothing to recognise; skip the (slower) face models
                 scores = []
             else:
                 # Low-confidence detections (det_score..0.9, e.g. a turned head) only count
                 # when they match the owner; only confident detections count as a stranger.
                 scores = []
+                new_box = None
+                tracked_now = 0
+                tracking = tracked_box is not None and now - tracked_seen <= TRACK_GAP
                 for f in engine.faces(frame):
                     s = best_score(engine.embed(frame, f), owner)
+                    if s < args.threshold and tracking and iou(f[:4], tracked_box) >= TRACK_IOU:
+                        # same face, same place as the verified owner a moment ago
+                        # (e.g. head turned to the side): still the owner
+                        tracked_now += 1
+                        s = args.threshold
+                    if s >= args.threshold:
+                        new_box = f[:4]
                     # owner: s >= threshold; stranger: confident face with s < stranger_threshold;
                     # anything in between (e.g. the owner turned sideways) is ignored
                     if s >= args.threshold or (
                         s < args.stranger_threshold and f[14] >= STRANGER_DET_SCORE
                     ):
                         scores.append(s)
+                if new_box is not None:
+                    tracked_box, tracked_seen = new_box, now
             log(logger, logging.DEBUG, "tick", face_count=len(scores),
                 best_score=round(max(scores), 3) if scores else None,
-                seconds_since_owner=round(now - last_owner, 1),
+                seconds_since_owner=round(now - last_owner, 1), tracked=tracked_now,
                 frame_brightness=round(brightness, 1), frame_contrast=round(contrast, 1),
                 covered=covered)
 
@@ -350,6 +390,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
                     log(logger, logging.ERROR, "lock command failed",
                         return_code=res.returncode, stderr=res.stderr.strip())
                 last_owner, stranger_since, covered_since = now, None, None
+                tracked_box = None
                 time.sleep(3)
                 continue
 
@@ -372,6 +413,8 @@ def main() -> None:
     sub = p.add_subparsers(dest="cmd", required=True)
     e = sub.add_parser("enroll")
     e.add_argument("--samples", type=int, default=15)
+    e.add_argument("--append", action="store_true",
+                   help="add samples (e.g. side views) to the existing enrollment")
     sub.add_parser("test")
     w = sub.add_parser("watch")
     w.add_argument("--stranger-seconds", type=float, default=1.0)
